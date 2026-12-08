@@ -1,10 +1,11 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 
 [CmdletBinding()]
 param(
     [string]$OutputDirectory,
     [ValidateRange(1, 365)]
-    [int]$EventDays = 14
+    [int]$EventDays = 14,
+    [string]$OsqueryPath = 'C:\Program Files\Perimeter 81\bin\osqueryi.exe'
 )
 
 $ErrorActionPreference = 'Continue'
@@ -56,7 +57,7 @@ if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
 }
 
 try {
-    $null = New-Item -ItemType Directory -Path $OutputDirectory -Force -ErrorAction Stop
+    $OutputDirectory = (New-Item -ItemType Directory -Path $OutputDirectory -Force -ErrorAction Stop).FullName
 }
 catch {
     Write-Error "Unable to create the report directory: $($_.Exception.Message)"
@@ -65,11 +66,10 @@ catch {
 
 $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $safeComputerName = ($env:COMPUTERNAME -replace '[^A-Za-z0-9_.-]', '_')
-$reportPath = Join-Path $OutputDirectory "Windows-Security-Report-${safeComputerName}-${timestamp}.txt"
-$osqueryExe = 'C:\Program Files\Perimeter 81\bin\osqueryi.exe'
+$reportName = "Windows-Security-Report-${safeComputerName}-${timestamp}.txt"
 $report = New-Object System.Collections.Generic.List[string]
 $collectionStep = 0
-$totalCollectionSteps = 12
+$totalCollectionSteps = 13
 
 function Add-Line {
     param([AllowEmptyString()][string]$Text = '')
@@ -130,15 +130,55 @@ Write-Host ("Collecting {0} diagnostic sections. Please wait..." -f $totalCollec
 Write-Host
 
 Add-CommandResult 'HARMONY SASE CLIENT VERSION' {
-    Get-ItemProperty `
-        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
-        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' `
-        -ErrorAction SilentlyContinue |
-        Where-Object {
-            $_.DisplayName -match 'Harmony SASE|Perimeter 81'
-        } |
-        Select-Object DisplayName, DisplayVersion, Publisher, InstallDate |
-        Format-Table -AutoSize
+    $agentNamePattern = '(?:Check\s*Point|Harmony)[\s_-]+SASE|Perimeter[\s_-]*81'
+    $uninstallPaths = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+        'HKCU:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    )
+
+    $installedAgents = @(Get-ItemProperty -Path $uninstallPaths -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -match $agentNamePattern })
+    if ($installedAgents) {
+        'Source: Windows uninstall registry'
+        $installedAgents |
+            Select-Object DisplayName, DisplayVersion, Publisher, InstallDate, InstallLocation |
+            Format-List
+    }
+
+    if (-not ($installedAgents | Where-Object { $_.DisplayVersion })) {
+        $programDirectories = @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}) |
+            Where-Object { $_ } | Select-Object -Unique
+        $relativePaths = @(
+            'Harmony SASE\Harmony SASE.exe'
+            'Check Point SASE\Check Point SASE.exe'
+            'Check Point\SASE\Check Point SASE.exe'
+            'Perimeter 81\Perimeter 81.exe'
+        )
+        $executables = @(foreach ($directory in $programDirectories) {
+            foreach ($relativePath in $relativePaths) {
+                $path = Join-Path $directory $relativePath
+                if (Test-Path -LiteralPath $path -PathType Leaf) {
+                    $item = Get-Item -LiteralPath $path -ErrorAction Stop
+                    [PSCustomObject]@{
+                        Path           = $item.FullName
+                        ProductName    = $item.VersionInfo.ProductName
+                        ProductVersion = $item.VersionInfo.ProductVersion
+                        FileVersion    = $item.VersionInfo.FileVersion
+                    }
+                }
+            }
+        })
+
+        if ($executables) {
+            'Source: agent executable version metadata'
+            $executables | Format-List
+        }
+        else {
+            '[Agent version unavailable from the uninstall registry or checked executable paths]'
+        }
+    }
 }
 
 Add-CommandResult 'WINDOWS INFORMATION' {
@@ -149,15 +189,114 @@ Add-CommandResult 'WINDOWS INFORMATION' {
         Select-Object DisplayVersion, CurrentBuildNumber, UBR
 }
 
-Add-CommandResult 'OSQUERY: WINDOWS SECURITY CENTER AND PRODUCTS' {
-    if (-not (Test-Path -LiteralPath $osqueryExe)) {
-        throw "osqueryi.exe was not found: $osqueryExe"
+Add-CommandResult 'HARMONY SASE EU TCP CONNECTIVITY' {
+    $endpoints = @(
+        @{ HostName = 'api.eu.sase.checkpoint.com'; Port = 443 }
+        @{ HostName = 'sdp.eu.sase.checkpoint.com'; Port = 5050 }
+    )
+
+    $tcpChecks = foreach ($endpoint in $endpoints) {
+        $check = [ordered]@{
+            ComputerName     = $endpoint.HostName
+            RemotePort       = $endpoint.Port
+            RemoteAddress    = $null
+            TcpTestSucceeded = $null
+            Details          = $null
+        }
+        $probeWarnings = @()
+        try {
+            $probe = Test-NetConnection -ComputerName $endpoint.HostName -Port $endpoint.Port `
+                -InformationLevel Detailed -WarningAction SilentlyContinue -WarningVariable probeWarnings -ErrorAction Stop
+            $check.RemoteAddress = $probe.RemoteAddress
+            $check.TcpTestSucceeded = $probe.TcpTestSucceeded
+            $check.Details = $probeWarnings -join ' | '
+        }
+        catch {
+            $check.Details = $_.Exception.Message
+        }
+        [PSCustomObject]$check
     }
 
-    @'
-SELECT * FROM windows_security_center;
-SELECT * FROM windows_security_products;
-'@ | & $osqueryExe
+    $tcpChecks | Format-List
+}
+
+Add-CommandResult 'WINDOWS SECURITY CENTER HEALTH AND OSQUERY' {
+    if ($OsqueryPath -and (Test-Path -LiteralPath $OsqueryPath -PathType Leaf)) {
+        try {
+            $osqueryExecutable = Get-Item -LiteralPath $OsqueryPath -ErrorAction Stop
+            if ($osqueryExecutable.Extension -ne '.exe') {
+                throw 'OsqueryPath must point to an executable file.'
+            }
+
+            $queries = @(
+                'SELECT * FROM windows_security_center;'
+                'SELECT * FROM windows_security_products;'
+            )
+            foreach ($query in $queries) {
+                $output = & $osqueryExecutable.FullName -json $query 2>&1
+                if ($LASTEXITCODE -ne 0) {
+                    throw ("osquery exit code {0}: {1}" -f $LASTEXITCODE, ($output -join ' '))
+                }
+                "Source: $($osqueryExecutable.FullName)"
+                $query
+                $output
+            }
+            return
+        }
+        catch {
+            "Osquery failed: $($_.Exception.Message)"
+        }
+    }
+    else {
+        "[Osquery skipped: osqueryi.exe was not found at $OsqueryPath]"
+    }
+
+    'Source: Windows Security Center API (WscGetSecurityProviderHealth)'
+    'See ANTIVIRUS PRODUCTS REGISTERED WITH WINDOWS SECURITY CENTER for per-product antivirus data.'
+    if (-not ('SaseDiagnostics.WindowsSecurityCenter' -as [type])) {
+        Add-Type -ErrorAction Stop -TypeDefinition @'
+using System.Runtime.InteropServices;
+
+namespace SaseDiagnostics
+{
+    public static class WindowsSecurityCenter
+    {
+        [DllImport("wscapi.dll", ExactSpelling = true)]
+        public static extern int WscGetSecurityProviderHealth(uint provider, out int health);
+    }
+}
+'@
+    }
+
+    $providers = [ordered]@{
+        Firewall         = 0x01
+        AutomaticUpdates = 0x02
+        Antivirus        = 0x04
+        InternetSettings = 0x10
+        UAC              = 0x20
+        SecurityCenter   = 0x40
+    }
+    $states = @{ 0 = 'Good'; 1 = 'Not monitored'; 2 = 'Poor'; 3 = 'Snoozed' }
+    $healthRows = foreach ($provider in $providers.GetEnumerator()) {
+        $health = 0
+        $result = [SaseDiagnostics.WindowsSecurityCenter]::WscGetSecurityProviderHealth(
+            [uint32]$provider.Value, [ref]$health
+        )
+        $state = switch ($result) {
+            0 {
+                if ($states.ContainsKey($health)) { $states[$health] }
+                else { "Unknown ($health)" }
+            }
+            1 { 'Poor (Security Center service unavailable)' }
+            default { 'Unavailable' }
+        }
+        [PSCustomObject]@{
+            Provider = $provider.Key
+            Health   = $state
+            HResult  = '0x{0:X8}' -f $result
+        }
+    }
+    $healthRows | Format-Table -AutoSize
 }
 
 Add-CommandResult 'ANTIVIRUS PRODUCTS REGISTERED WITH WINDOWS SECURITY CENTER' {
@@ -275,21 +414,49 @@ if (-not $isAdmin) {
 }
 
 Write-Host
-Write-Host '[Report] Saving diagnostic report...' -ForegroundColor Cyan
+Write-Host '[Report] Saving diagnostics to a temporary folder during Check Point collection...' -ForegroundColor Cyan
 try {
+    # The vendor collector rotates its log folder into Previous Runs.
+    $saseStagingPath = Join-Path ([IO.Path]::GetTempPath()) ('SaseDiagnostics-' + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $saseStagingPath -ErrorAction Stop
+    $saseStagedReportPath = Join-Path $saseStagingPath $reportName
+    $saseEdgeCaseFallbackPath = [IO.Path]::ChangeExtension($saseStagedReportPath, 'edge-case-checks.txt')
     $utf8Bom = New-Object System.Text.UTF8Encoding($true)
-    [IO.File]::WriteAllLines($reportPath, $report, $utf8Bom)
+    [IO.File]::WriteAllLines($saseStagedReportPath, $report, $utf8Bom)
 }
 catch {
     Write-Error "Unable to save the report: $($_.Exception.Message)"
     exit 1
 }
 
-Write-Host
-Write-Host 'Done. The security report was saved to:' -ForegroundColor Green
-Write-Host $reportPath -ForegroundColor Cyan
-Write-Host
-Write-Host 'This TXT report is stored alongside the Harmony SASE support logs.'
+function Publish-SaseReports {
+    param([switch]$KeepStaged)
+
+    try {
+        $null = New-Item -ItemType Directory -Path $OutputDirectory -Force -ErrorAction Stop
+        foreach ($stagedFile in @($saseStagedReportPath, $saseEdgeCaseFallbackPath)) {
+            if (Test-Path -LiteralPath $stagedFile -PathType Leaf) {
+                $destination = Join-Path $OutputDirectory ([IO.Path]::GetFileName($stagedFile))
+                try {
+                    if ($KeepStaged) {
+                        Copy-Item -LiteralPath $stagedFile -Destination $destination -Force -ErrorAction Stop
+                    }
+                    else {
+                        Move-Item -LiteralPath $stagedFile -Destination $destination -Force -ErrorAction Stop
+                    }
+                    Microsoft.PowerShell.Utility\Write-Host ("[Report] Saved: {0}" -f $destination) -ForegroundColor Green
+                }
+                catch {
+                    Write-Warning ("Unable to publish the report to {0}. Copy available at {1}. {2}" -f $destination, $stagedFile, $_.Exception.Message)
+                }
+            }
+        }
+    }
+    catch {
+        Write-Warning ("Unable to use the report folder. Reports are available at {0}. {1}" -f $saseStagingPath, $_.Exception.Message)
+    }
+}
+
 Write-Host
 Write-Host '[Log Collector] Downloading Check Point support Log Collector...' -ForegroundColor Yellow
 $logCollectorUrl = 'https://supportbucketshare.s3.us-east-1.amazonaws.com/Custom+Scripts/Log+Collector/Log+Collector+PS.ps1'
@@ -299,12 +466,7 @@ try {
     $logCollectorScript = (New-Object System.Net.WebClient).DownloadString($logCollectorUrl)
     $downloadTimer.Stop()
     Write-Host ("[Log Collector] Download completed in {0:N1} seconds." -f $downloadTimer.Elapsed.TotalSeconds) -ForegroundColor Green
-    Write-Host '[Log Collector] Automatic answers enabled: Extended logs = N, Data Residency = EU (2).' -ForegroundColor Cyan
-
-    # Check Point Log Collector v11 has an unhandled exception in Test-Port:
-    # TcpClient.ConnectAsync(...).Wait(250) throws when DNS resolution or the TCP
-    # connection fails. Replace the complete Test-Port function by boundaries rather
-    # than exact text, so CRLF/whitespace/vendor formatting changes do not break the patch.
+    # Locate the legacy Test-Port function without relying on adjacent comments.
     $newTestPort = @'
 function Test-Port {
     param(
@@ -350,60 +512,148 @@ function Test-Port {
 
 '@
 
-    $testPortStart = $logCollectorScript.IndexOf('function Test-Port {', [System.StringComparison]::Ordinal)
-    $testPortEndMarker = '#Get Certificate information'
-    $testPortEnd = $logCollectorScript.IndexOf($testPortEndMarker, $testPortStart, [System.StringComparison]::Ordinal)
+    $tokens = $null
+    $parseErrors = $null
+    $collectorAst = [System.Management.Automation.Language.Parser]::ParseInput(
+        $logCollectorScript, [ref]$tokens, [ref]$parseErrors
+    )
+    if ($parseErrors) {
+        throw "Downloaded Check Point Log Collector could not be parsed: $($parseErrors[0].Message)"
+    }
 
-    if ($testPortStart -ge 0 -and $testPortEnd -gt $testPortStart) {
-        $beforeTestPort = $logCollectorScript.Substring(0, $testPortStart)
-        $afterTestPort = $logCollectorScript.Substring($testPortEnd)
-        $logCollectorScript = $beforeTestPort + $newTestPort + $afterTestPort
+    $legacyWait = '\$TCPClient\s*\.\s*ConnectAsync\s*\(\s*\$RemoteHost\s*,\s*\$Port\s*\)\s*\.\s*Wait\s*\(\s*250\s*\)'
+    $legacyFunctions = @($collectorAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Test-Port' -and
+        $node.Body.Extent.Text -match $legacyWait
+    }, $true))
 
-        Write-Host '[Log Collector] Applied compatibility fix for Check Point v11 Test-Port DNS/TCP exception.' -ForegroundColor Green
+    if ($legacyFunctions.Count -eq 1) {
+        $extent = $legacyFunctions[0].Extent
+        $logCollectorScript = $logCollectorScript.Substring(0, $extent.StartOffset) +
+            $newTestPort + $logCollectorScript.Substring($extent.EndOffset)
 
-        # Verify that the dangerous vendor Wait() call was actually removed before execution.
-        if ($logCollectorScript -match '\$TCPClient\.ConnectAsync\(\$RemoteHost,\s*\$Port\)\.Wait\(250\)') {
-            throw 'Compatibility patch verification failed: original Test-Port Wait(250) call is still present.'
+        if ($logCollectorScript -match $legacyWait) {
+            throw 'Compatibility patch verification failed: the legacy Test-Port call is still present.'
         }
-        Write-Host '[Log Collector] Patch verification passed.' -ForegroundColor Green
+        Write-Host '[Log Collector] Applied the legacy Test-Port compatibility fix.' -ForegroundColor Green
     }
     else {
-        throw 'Unable to locate the Test-Port function boundaries in the downloaded Check Point collector. Vendor script was not executed.'
+        Write-Host '[Log Collector] No unique legacy Test-Port pattern found. Using the vendor script as supplied.' -ForegroundColor Cyan
+    }
+
+    # v16 can pass a certificate record to Out-File during the edge-case checks.
+    # Preserve the normal destination and use a separate report only for that record.
+    if ($legacyFunctions.Count -eq 1) {
+        $collectorAst = [System.Management.Automation.Language.Parser]::ParseInput(
+            $logCollectorScript, [ref]$tokens, [ref]$parseErrors
+        )
+        if ($parseErrors) {
+            throw "Check Point Log Collector did not parse after the Test-Port patch: $($parseErrors[0].Message)"
+        }
+    }
+
+    $edgeCaseFunctions = @($collectorAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Invoke-EdgeCaseChecks'
+    }, $true))
+    if ($edgeCaseFunctions.Count -eq 1) {
+        $edgeCaseWriters = @($edgeCaseFunctions[0].Body.FindAll({
+            param($node)
+            $node -is [System.Management.Automation.Language.PipelineAst] -and
+            $node.Extent.Text -match '^\(\s*\$summary\s*\+\s*\$o\s*\)\s*\|\s*Out-File\s+-FilePath\s+\$f\s+-Encoding\s+UTF8$'
+        }, $true))
+        if ($edgeCaseWriters.Count -eq 1) {
+            $extent = $edgeCaseWriters[0].Extent
+            $edgeCaseWriterReplacement = @'
+if (($f -isnot [string] -and $null -ne $f.Cert) -or
+    ($f -is [string] -and $f -match '^\s*@\{Name=.*;\s*Cert=')) {
+        ($summary + $o) | Out-File -LiteralPath $saseEdgeCaseFallbackPath -Encoding UTF8 -ErrorAction Stop
+        Write-Host ("[Log Collector] Edge case checks saved separately: {0}" -f $saseEdgeCaseFallbackPath) -ForegroundColor Yellow
+    }
+    else {
+        ($summary + $o) | Out-File -FilePath $f -Encoding UTF8
+    }
+'@
+            $logCollectorScript = $logCollectorScript.Substring(0, $extent.StartOffset) +
+                $edgeCaseWriterReplacement + $logCollectorScript.Substring($extent.EndOffset)
+            $null = [scriptblock]::Create($logCollectorScript)
+        }
     }
 
     Write-Host '[Log Collector] Starting collector...' -ForegroundColor Yellow
+    Write-Host '[Log Collector] Recognized prompts are answered automatically: Extended logs = N, Data Residency = EU (2).' -ForegroundColor Cyan
     Write-Host
 
-    # The Check Point collector currently asks two Read-Host questions before collection.
-    # Shadow Read-Host only while the vendor script runs. The first two answers are
-    # supplied automatically; any later/unexpected prompt falls back to normal Read-Host.
-    $collectorAnswers = New-Object 'System.Collections.Generic.Queue[string]'
-    $collectorAnswers.Enqueue('n')
-    $collectorAnswers.Enqueue('2')
+    # The vendor can print the region menu separately from the Read-Host prompt.
+    & {
+        $collectorMenu = New-Object 'System.Collections.Generic.Queue[string]'
+        $euOptionPattern = '(?:\[\s*2\s*\]|\(\s*2\s*\)|\b2\s*[.):=\-]|\b2(?=\s))\s*(?:EU|Europe|European Union)\b|\b(?:EU|Europe|European Union)\s*\(\s*2\s*\)'
+        $genericChoicePattern = '^\s*(?:(?:(?:please\s+)?(?:enter|select|choose|type)\s+)?(?:(?:an?|the|your)\s+)?(?:choice|selection|option|number|region)(?:\s*\([^)]*\))?\s*[:?]?|[:>])?\s*$'
 
-    function Read-Host {
-        param([Parameter(Position = 0)][string]$Prompt)
+        $enterPausePattern = '(?im)^\s*(?:please\s+)?(?:press|hit)\s+(?:(?:the\s+)?[<\[]?(?:enter|return)\b[>\]]?|any\s+key\b)'
 
-        if ($script:collectorAnswers -and $script:collectorAnswers.Count -gt 0) {
-            $answer = $script:collectorAnswers.Dequeue()
-            if ([string]::IsNullOrWhiteSpace($Prompt)) {
-                Write-Host $answer
-            }
-            else {
-                Write-Host ("{0}: {1}" -f $Prompt, $answer)
-            }
-            return $answer
+        function Pause {
+            Publish-SaseReports -KeepStaged
+            $null = Microsoft.PowerShell.Utility\Read-Host 'Press Enter to continue'
         }
 
-        Microsoft.PowerShell.Utility\Read-Host @PSBoundParameters
-    }
+        function Write-Host {
+            [CmdletBinding()]
+            param(
+                [Parameter(Position = 0, ValueFromPipeline, ValueFromRemainingArguments)]
+                [object]$Object,
+                [ConsoleColor]$ForegroundColor,
+                [ConsoleColor]$BackgroundColor,
+                [switch]$NoNewline,
+                [object]$Separator = ' '
+            )
 
-    try {
+            process {
+                if ($null -ne $Object) {
+                    $message = @($Object) -join ([string]$Separator)
+                    if ($message -match $enterPausePattern) {
+                        Publish-SaseReports -KeepStaged
+                    }
+                    $collectorMenu.Enqueue($message)
+                    if ($collectorMenu.Count -gt 12) {
+                        $null = $collectorMenu.Dequeue()
+                    }
+                }
+                Microsoft.PowerShell.Utility\Write-Host @PSBoundParameters
+            }
+        }
+
+        function Read-Host {
+            param(
+                [Parameter(Position = 0)][string]$Prompt,
+                [switch]$AsSecureString,
+                [switch]$MaskInput
+            )
+
+            $recentMenu = $collectorMenu -join "`n"
+            $collectorMenu.Clear()
+            if (-not $AsSecureString -and -not $MaskInput) {
+                if ($Prompt -match '\bextended\s+logs?\b') {
+                    Microsoft.PowerShell.Utility\Write-Host '[Log Collector] Extended logs: N (automatic)'
+                    return 'n'
+                }
+                if ($Prompt -match '\bdata\s+residency\b' -or
+                    ($Prompt -match $genericChoicePattern -and "$recentMenu`n$Prompt" -match $euOptionPattern)) {
+                    Microsoft.PowerShell.Utility\Write-Host '[Log Collector] Data Residency: 2 (EU, automatic)'
+                    return '2'
+                }
+            }
+
+            if ($Prompt -match $enterPausePattern) {
+                Publish-SaseReports -KeepStaged
+            }
+            Microsoft.PowerShell.Utility\Read-Host @PSBoundParameters
+        }
+
         Invoke-Expression $logCollectorScript
-    }
-    finally {
-        Remove-Item Function:\Read-Host -ErrorAction SilentlyContinue
-        Remove-Variable collectorAnswers -Scope Script -ErrorAction SilentlyContinue
     }
 }
 catch {
@@ -480,6 +730,13 @@ catch {
                 }
             }
         }
+    }
+}
+finally {
+    Publish-SaseReports
+
+    if (-not (Get-ChildItem -LiteralPath $saseStagingPath -Force -ErrorAction SilentlyContinue)) {
+        Remove-Item -LiteralPath $saseStagingPath -ErrorAction SilentlyContinue
     }
 }
 
