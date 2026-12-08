@@ -190,33 +190,96 @@ Add-CommandResult 'WINDOWS INFORMATION' {
 }
 
 Add-CommandResult 'HARMONY SASE EU TCP CONNECTIVITY' {
+    # EU and shared hosts from Check Point's agent connectivity guide.
+    # The additional SDP 5050 probe is retained for comparison with earlier reports.
     $endpoints = @(
         @{ HostName = 'api.eu.sase.checkpoint.com'; Port = 443 }
         @{ HostName = 'sdp.eu.sase.checkpoint.com'; Port = 5050 }
+        @{ HostName = 'sdp.eu.sase.checkpoint.com'; Port = 443 }
+        @{ HostName = 'sdpv2-agent-ws.eu.sase.checkpoint.com'; Port = 443 }
+        @{ HostName = 'eu.sase.checkpoint.com'; Port = 443 }
+        @{ HostName = 'auth.eu.sase.checkpoint.com'; Port = 443 }
+        @{ HostName = 'static.eu.sase.checkpoint.com'; Port = 443 }
+        @{ HostName = 'cp-external.eu.sase.checkpoint.com'; Port = 443 }
+        @{ HostName = 'yarkon-443.eu.sase.checkpoint.com'; Port = 443 }
+        @{ HostName = 'yarkon.eu.sase.checkpoint.com'; Port = 50051 }
+        @{ HostName = 'swg-pu-lb-production.safersoftware.net'; Port = 50051 }
+        @{ HostName = 'cdn.auth0.com'; Port = 443 }
+        @{ HostName = 'upgrade.bitdefender.com'; Port = 443 }
+        @{ HostName = 'p81-assets.perimeter81.com'; Port = 443 }
+        @{ HostName = 'fonts.googleapis.com'; Port = 443 }
+        @{ HostName = 'url-rep.kube1.iaas.checkpoint.com'; Port = 443 }
+        @{ HostName = 'cws.checkpoint.com'; Port = 443 }
+        @{ HostName = 'web-rep.iaas.checkpoint.com'; Port = 443 }
+        @{ HostName = 'te.checkpoint.com'; Port = 443 }
+        @{ HostName = 'url-rep.iaas.checkpoint.com'; Port = 443 }
+        @{ HostName = 'www.w3.org'; Port = 443 }
+        @{ HostName = 'c2pa.org'; Port = 443 }
+        @{ HostName = 'cloudinfra-gw.portal.checkpoint.com'; Port = 443 }
     )
 
-    $tcpChecks = foreach ($endpoint in $endpoints) {
-        $check = [ordered]@{
-            ComputerName     = $endpoint.HostName
-            RemotePort       = $endpoint.Port
-            RemoteAddress    = $null
-            TcpTestSucceeded = $null
-            Details          = $null
+    'Source: Check Point SASE connectivity and firewall guides, plus the SDP 5050 comparison.'
+    'Scope: Direct TCP connections to fixed hosts. Tenant-specific hosts, wildcards, TLS and HTTP are outside this test.'
+    $timeoutMs = 8000
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $probes = foreach ($endpoint in $endpoints) {
+        $probe = @{
+            Client = $null
+            Task   = $null
+            Result = [PSCustomObject]@{
+                ComputerName     = $endpoint.HostName
+                RemotePort       = $endpoint.Port
+                RemoteAddress    = $null
+                TcpTestSucceeded = $false
+                Details          = $null
+            }
         }
-        $probeWarnings = @()
         try {
-            $probe = Test-NetConnection -ComputerName $endpoint.HostName -Port $endpoint.Port `
-                -InformationLevel Detailed -WarningAction SilentlyContinue -WarningVariable probeWarnings -ErrorAction Stop
-            $check.RemoteAddress = $probe.RemoteAddress
-            $check.TcpTestSucceeded = $probe.TcpTestSucceeded
-            $check.Details = $probeWarnings -join ' | '
+            if ([System.Net.Sockets.Socket]::OSSupportsIPv6) {
+                $probe.Client = [System.Net.Sockets.TcpClient]::new([System.Net.Sockets.AddressFamily]::InterNetworkV6)
+                $probe.Client.Client.DualMode = $true
+            }
+            else {
+                $probe.Client = [System.Net.Sockets.TcpClient]::new()
+            }
+            $probe.Task = $probe.Client.ConnectAsync([string]$endpoint.HostName, [int]$endpoint.Port)
         }
         catch {
-            $check.Details = $_.Exception.Message
+            $probe.Result.Details = $_.Exception.GetBaseException().Message
         }
-        [PSCustomObject]$check
+        $probe
     }
 
+    $tcpChecks = foreach ($probe in $probes) {
+        try {
+            if ($null -ne $probe.Task) {
+                $remainingMs = [int][Math]::Max(0, $timeoutMs - $timer.ElapsedMilliseconds)
+                if ($probe.Task.Wait($remainingMs)) {
+                    $remoteAddress = $probe.Client.Client.RemoteEndPoint.Address
+                    if ($remoteAddress.IsIPv4MappedToIPv6) {
+                        $remoteAddress = $remoteAddress.MapToIPv4()
+                    }
+                    $probe.Result.RemoteAddress = $remoteAddress.ToString()
+                    $probe.Result.TcpTestSucceeded = $true
+                }
+                else {
+                    $probe.Result.Details = "DNS lookup or TCP connect timed out within the ${timeoutMs} ms test window."
+                }
+            }
+        }
+        catch {
+            $probe.Result.Details = $_.Exception.GetBaseException().Message
+        }
+        finally {
+            if ($null -ne $probe.Client) {
+                $probe.Client.Dispose()
+            }
+        }
+        $probe.Result
+    }
+
+    $passed = @($tcpChecks | Where-Object { $_.TcpTestSucceeded }).Count
+    "Direct TCP succeeded for $passed of $($endpoints.Count) host and port pairs."
     $tcpChecks | Format-List
 }
 
@@ -421,6 +484,7 @@ try {
     $null = New-Item -ItemType Directory -Path $saseStagingPath -ErrorAction Stop
     $saseStagedReportPath = Join-Path $saseStagingPath $reportName
     $saseEdgeCaseFallbackPath = [IO.Path]::ChangeExtension($saseStagedReportPath, 'edge-case-checks.txt')
+    $saseVendorConnectivityPath = [IO.Path]::ChangeExtension($saseStagedReportPath, 'checkpoint-connectivity.txt')
     $utf8Bom = New-Object System.Text.UTF8Encoding($true)
     [IO.File]::WriteAllLines($saseStagedReportPath, $report, $utf8Bom)
 }
@@ -434,7 +498,7 @@ function Publish-SaseReports {
 
     try {
         $null = New-Item -ItemType Directory -Path $OutputDirectory -Force -ErrorAction Stop
-        foreach ($stagedFile in @($saseStagedReportPath, $saseEdgeCaseFallbackPath)) {
+        foreach ($stagedFile in @($saseStagedReportPath, $saseEdgeCaseFallbackPath, $saseVendorConnectivityPath)) {
             if (Test-Path -LiteralPath $stagedFile -PathType Leaf) {
                 $destination = Join-Path $OutputDirectory ([IO.Path]::GetFileName($stagedFile))
                 try {
@@ -581,6 +645,54 @@ if (($f -isnot [string] -and $null -ne $f.Cert) -or
                 $edgeCaseWriterReplacement + $logCollectorScript.Substring($extent.EndOffset)
             $null = [scriptblock]::Create($logCollectorScript)
         }
+    }
+
+    # Preserve the vendor's actual report before it deletes its unpacked log folder.
+    $vendorConnectivityFilePattern = '(?im)^\$connFile\s*=\s*"\$outDir\\connectivity_tests\.txt"'
+    $vendorTcpEndPattern = '(?im)^function\s+Invoke-EdgeCaseChecks\s*\{'
+    $vendorTlsEndPattern = '(?im)^\$ciphers\s*=\s*\(Get-TlsCipherSuite\)'
+    $vendorTcpEnd = [regex]::Matches($logCollectorScript, $vendorTcpEndPattern)
+    if ($logCollectorScript -match $vendorConnectivityFilePattern -and $vendorTcpEnd.Count -eq 1) {
+        $captureVendorTcp = @'
+try {
+    Copy-Item -LiteralPath $connFile -Destination $saseVendorConnectivityPath -Force -ErrorAction Stop
+}
+catch {
+    Write-Warning ("Unable to save the Check Point connectivity results: {0}" -f $_.Exception.Message)
+}
+
+'@
+        $logCollectorScript = $logCollectorScript.Insert($vendorTcpEnd[0].Index, $captureVendorTcp + [Environment]::NewLine)
+
+        $vendorTlsEnd = [regex]::Matches($logCollectorScript, $vendorTlsEndPattern)
+        if ($vendorTlsEnd.Count -eq 1) {
+            $captureVendorPingAndTls = @'
+try {
+    if (Test-Path -LiteralPath $saseVendorConnectivityPath -PathType Leaf) {
+        $vendorNetworkFiles = Get-ChildItem -LiteralPath $outDir -File -Filter '*.txt' -ErrorAction Stop |
+            Where-Object { $_.Name -match '^(?:ping_[A-Za-z0-9.-]+|cert_[A-Za-z0-9.-]+_\d+|cert_skipped)\.txt$' } |
+            Sort-Object Name
+        foreach ($vendorNetworkFile in $vendorNetworkFiles) {
+            $vendorNetworkText = Get-Content -LiteralPath $vendorNetworkFile.FullName -Raw -ErrorAction Stop
+            Add-Content -LiteralPath $saseVendorConnectivityPath -Encoding UTF8 -ErrorAction Stop -Value @(
+                ''
+                "--- $($vendorNetworkFile.Name) ---"
+                $vendorNetworkText
+            )
+        }
+    }
+}
+catch {
+    Write-Warning ("Unable to append Check Point ping or TLS results: {0}" -f $_.Exception.Message)
+}
+
+'@
+            $logCollectorScript = $logCollectorScript.Insert($vendorTlsEnd[0].Index, $captureVendorPingAndTls + [Environment]::NewLine)
+        }
+        $null = [scriptblock]::Create($logCollectorScript)
+    }
+    else {
+        Write-Warning 'This Check Point collector layout does not expose the expected connectivity report. The independent TCP results are in the main TXT.'
     }
 
     Write-Host '[Log Collector] Starting collector...' -ForegroundColor Yellow
