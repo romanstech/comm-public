@@ -69,7 +69,7 @@ $safeComputerName = ($env:COMPUTERNAME -replace '[^A-Za-z0-9_.-]', '_')
 $reportName = "Windows-Security-Report-${safeComputerName}-${timestamp}.txt"
 $report = New-Object System.Collections.Generic.List[string]
 $collectionStep = 0
-$totalCollectionSteps = 13
+$totalCollectionSteps = 14
 
 function Add-Line {
     param([AllowEmptyString()][string]$Text = '')
@@ -152,8 +152,10 @@ Add-CommandResult 'HARMONY SASE CLIENT VERSION' {
             Where-Object { $_ } | Select-Object -Unique
         $relativePaths = @(
             'Harmony SASE\Harmony SASE.exe'
+            'Check Point SASE\CheckPointSASE.exe'
             'Check Point SASE\Check Point SASE.exe'
             'Check Point\SASE\Check Point SASE.exe'
+            'Perimeter 81\Perimeter81.exe'
             'Perimeter 81\Perimeter 81.exe'
         )
         $executables = @(foreach ($directory in $programDirectories) {
@@ -197,7 +199,7 @@ Add-CommandResult 'HARMONY SASE EU TCP CONNECTIVITY' {
         @{ HostName = 'sdp.eu.sase.checkpoint.com'; Port = 5050 }
         @{ HostName = 'sdp.eu.sase.checkpoint.com'; Port = 443 }
         @{ HostName = 'sdpv2-agent-ws.eu.sase.checkpoint.com'; Port = 443 }
-        @{ HostName = 'eu.sase.checkpoint.com'; Port = 443 }
+        @{ HostName = 'yarkon-events.eu.sase.checkpoint.com'; Port = 443 }
         @{ HostName = 'auth.eu.sase.checkpoint.com'; Port = 443 }
         @{ HostName = 'static.eu.sase.checkpoint.com'; Port = 443 }
         @{ HostName = 'cp-external.eu.sase.checkpoint.com'; Port = 443 }
@@ -284,6 +286,10 @@ Add-CommandResult 'HARMONY SASE EU TCP CONNECTIVITY' {
 }
 
 Add-CommandResult 'WINDOWS SECURITY CENTER HEALTH AND OSQUERY' {
+    if (-not $PSBoundParameters.ContainsKey('OsqueryPath') -and -not (Test-Path -LiteralPath $OsqueryPath -PathType Leaf)) {
+        $candidate = 'C:\Program Files\Check Point SASE\bin\osqueryi.exe'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $OsqueryPath = $candidate }
+    }
     if ($OsqueryPath -and (Test-Path -LiteralPath $OsqueryPath -PathType Leaf)) {
         try {
             $osqueryExecutable = Get-Item -LiteralPath $OsqueryPath -ErrorAction Stop
@@ -466,6 +472,80 @@ Add-CommandResult "DEFENDER ERRORS AND WARNINGS FROM THE LAST $EventDays DAYS" {
         Sort-Object TimeCreated -Descending |
         Select-Object -First 50 TimeCreated, Id, LevelDisplayName, Message |
         Format-List
+}
+
+Add-CommandResult 'SASE 13.4 UPGRADE READINESS (WINDOWS)' {
+    'Reference: Check Point Preparing for SASE Agent 13.4 Upgrade, 2026-12-21.'
+    'Read-only inventory. Missing new files on older agents is expected; missing exclusions are readiness findings, not proof of blocking.'
+    $old = 'C:\Program Files\Perimeter 81'
+    $new = 'C:\Program Files\Check Point SASE'
+    $profiles = @(Get-CimInstance Win32_UserProfile -ErrorAction SilentlyContinue | Where-Object { -not $_.Special -and $_.LocalPath -and (Test-Path -LiteralPath $_.LocalPath) })
+    $folders = @($new, 'C:\ProgramData\CheckPointSASE', 'C:\Windows\System32\config\systemprofile\AppData\Local\CheckPointSASE', 'C:\Windows\Temp\CheckPointSASEDowngrade', 'C:\Windows\Temp\CheckPointSASELegacyState', 'C:\ProgramData\Check Point SASE Logs')
+    $folders += @(Join-Path $env:LOCALAPPDATA 'CheckPointSASE')
+    $folders += @($profiles | ForEach-Object { Join-Path $_.LocalPath 'AppData\Local\CheckPointSASE' })
+    $processes = @('CheckPointSASE.exe','CheckPointSASE.Service.exe','CheckPointSASE.HelperService.exe','CheckPointSASE.VpnHost.exe','CheckPointSASE.Updater.exe','CheckPointSASE.Cli.exe','CheckPointSASE.DumpCreator.exe')
+    $legacy = @($old, 'C:\Windows\System32\drivers\Perimeter81netfilter2.sys')
+    $pref = $null
+    try { $pref = Get-MpPreference -ErrorAction Stop } catch { "Defender exclusions unavailable: $($_.Exception.Message)" }
+    function Test-SaseExclusion {
+        param([string]$Target, [string[]]$Entries, [switch]$Process)
+        foreach ($entry in $Entries) {
+            if (-not $entry) { continue }
+            $expanded = [Environment]::ExpandEnvironmentVariables($entry).TrimEnd('\')
+            if ($Target -ieq $expanded) { return 'Exact' }
+            if ($Process -and ([IO.Path]::GetFileName($Target) -ieq $expanded)) { return 'Name only (review scope)' }
+            if (-not $Process -and $Target.StartsWith($expanded + '\', [StringComparison]::OrdinalIgnoreCase)) { return 'Parent path (review scope)' }
+        }
+        return 'Not confirmed (review wildcard, variables and managed policy)'
+    }
+    '--- Defender folder and legacy driver exclusions ---'
+    @($folders + $legacy | Select-Object -Unique | ForEach-Object {
+        [pscustomobject]@{ Path = $_; Exists = Test-Path -LiteralPath $_; Exclusion = if ($null -eq $pref) { 'Unknown' } else { Test-SaseExclusion $_ $pref.ExclusionPath } }
+    }) | Format-Table -AutoSize
+    '--- Defender process exclusions (separate from path exclusions) ---'
+    $processes | ForEach-Object {
+        $path = Join-Path $new $_
+        [pscustomobject]@{ Path = $path; Exists = Test-Path -LiteralPath $path; Exclusion = if ($null -eq $pref) { 'Unknown' } else { Test-SaseExclusion $path $pref.ExclusionProcess -Process } }
+    } | Format-Table -AutoSize
+    'Other EDR and centrally managed exclusions require administrator verification. Environment variables are expanded in the collector context only.'
+    '--- Services and executable paths ---'
+    $services = @(Get-CimInstance Win32_Service -ErrorAction Stop | Where-Object { $_.Name -match '^(Perimeter81|CheckPointSASE)\.' })
+    $services | Select-Object Name, DisplayName, State, StartMode, PathName | Format-List
+    foreach ($role in @('Service','HelperService','VpnHost')) {
+        $matches = @($services | Where-Object { $_.Name -in "Perimeter81.$role", "CheckPointSASE.$role" })
+        if ($matches | Where-Object State -eq 'Running') { "$role : running (legacy or new)" }
+        elseif ($role -eq 'VpnHost') { "$role : not running; may be normal when disconnected" }
+        else { "$role : neither service running; investigate" }
+    }
+    Get-Process -Name 'Perimeter81*','CheckPointSASE*' -ErrorAction SilentlyContinue | Select-Object ProcessName, Id, Path | Format-Table -AutoSize
+    '--- Registry and data locations ---'
+    $paths = @($old,$new,'HKLM:\SOFTWARE\Perimeter81','HKLM:\SOFTWARE\CheckPointSASE','HKLM:\SOFTWARE\WOW6432Node\Perimeter81','HKLM:\SOFTWARE\WOW6432Node\CheckPointSASE','C:\ProgramData\Perimeter81','C:\ProgramData\Harmony SASE Logs','C:\Windows\System32\config\systemprofile\AppData\Local\Perimeter81') + $folders
+    $paths += @($profiles | ForEach-Object { Join-Path $_.LocalPath 'AppData\Local\Perimeter81' })
+    $paths | Select-Object -Unique | ForEach-Object { [pscustomobject]@{ Path = $_; Exists = Test-Path -LiteralPath $_ } } | Format-Table -AutoSize
+    'Both installation folders and the legacy launcher can remain after upgrade.'
+    '--- Root CA inventory ---'
+    Get-ChildItem Cert:\LocalMachine\Root, Cert:\CurrentUser\Root -ErrorAction Continue | Where-Object { $_.Subject -match 'Check Point (Harmony )?SASE' -or $_.FriendlyName -match 'Check Point (Harmony )?SASE' } | Select-Object PSParentPath, Subject, FriendlyName, Thumbprint, NotBefore, NotAfter | Format-List
+    'Certificate policy and GPO references must be reviewed centrally; local CA presence does not prove policy readiness.'
+    '--- Effective firewall application rules ---'
+    try {
+        Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -ErrorAction Stop | Where-Object { $_.Program -match 'Perimeter\s*81|Check\s*Point\s*SASE' } | ForEach-Object {
+            $program = $_.Program
+            $_ | Get-NetFirewallRule -ErrorAction Continue | Select-Object DisplayName, Enabled, Direction, Action, PolicyStoreSource, @{Name='Program';Expression={$program}}
+        } | Format-Table -AutoSize
+    } catch { "Firewall inventory unavailable: $($_.Exception.Message)" }
+    'Review legacy path-based allow/block rules; no rules are modified.'
+    '--- Unchanged network drivers ---'
+    Get-CimInstance Win32_SystemDriver -ErrorAction Continue | Where-Object { $_.Name -match 'Perimeter81netfilter2|tap0901|WireGuard' -or $_.PathName -match 'Perimeter81netfilter2|tap0901|WireGuard' } | Select-Object Name, State, StartMode, PathName | Format-List
+    '--- Pending file operations ---'
+    $pending = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -ErrorAction Stop
+    foreach ($name in @('PendingFileRenameOperations','PendingFileRenameOperations2')) {
+        $values = @($pending.$name)
+        if ($pending.$name) { "$name : pending"; $values | ForEach-Object { if ($_ -match 'Perimeter\s*81|Check\s*Point\s*SASE|tap0901|WireGuard') { "SASE-related candidate: $_" } else { $_ } } }
+        else { "$name : none" }
+    }
+    '--- Windows Insider configuration (not a compatibility verdict) ---'
+    Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\WindowsSelfHost\Applicability','HKLM:\SOFTWARE\Microsoft\WindowsSelfHost\UI\Selection' -ErrorAction SilentlyContinue | Select-Object PSPath, BranchName, Ring, ContentType, UIBranch, UIRing, UIContentType | Format-List
+    'Review external monitoring, SIEM paths, GPO registry references and certificate policies for both generations.'
 }
 
 Add-Section 'NOTES'
